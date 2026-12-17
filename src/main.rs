@@ -85,7 +85,7 @@ impl StreamPrinter {
 
 fn print_usage() {
     eprintln!(
-        r#"ferrous-llm — From-scratch Rust + sm_86 CUDA + AVX2/AVX-512 LLM & MoE Inference Engine
+        r#"ferrous-llm — From-scratch Rust + sm_61 Pascal CUDA + Zen 3 AVX2/F16C/FMA LLM & MoE Inference Engine
 
 USAGE:
   ferrous-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat!

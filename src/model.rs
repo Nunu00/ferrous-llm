@@ -1330,11 +1330,12 @@ impl LlmModel {
 
         // Live-calibrate RTX 3050 P0 keepalive speed (250k warm-up ensures full P0 Boost before timing!)
         let p0_iters_per_ms = if cfg.n_experts > 0 || has_cpu_dense {
-            let _ = kernels.p0_keepalive(&cuda, scratch.moe_tmp.ptr, 250_000, 20, cuda.compute_stream);
+            let p0_blocks = (cuda.sm_count as u32).clamp(4, 20);
+            let _ = kernels.p0_keepalive(&cuda, scratch.moe_tmp.ptr, 250_000, p0_blocks, cuda.compute_stream);
             let _ = cuda.sync_stream(cuda.compute_stream);
             let t_cal = Instant::now();
             let cal_iters = 80_000i32;
-            let _ = kernels.p0_keepalive(&cuda, scratch.moe_tmp.ptr, cal_iters, 20, cuda.compute_stream);
+            let _ = kernels.p0_keepalive(&cuda, scratch.moe_tmp.ptr, cal_iters, p0_blocks, cuda.compute_stream);
             let _ = cuda.sync_stream(cuda.compute_stream);
             let cal_ms = (dur_s(t_cal.elapsed()) * 1000.0).max(0.25);
             (cal_iters as f64 / cal_ms).clamp(15_000.0, 120_000.0)
@@ -1636,7 +1637,8 @@ impl LlmModel {
     fn poke_p0_if_needed(&self, last_poke: &mut Instant) -> Result<(), String> {
         if last_poke.elapsed().as_secs_f64() >= 0.0035 {
             let iters = ((0.55 * self.p0_iters_per_ms) as i32).clamp(12_000, 80_000);
-            self.kernels.p0_keepalive(&self.cuda, self.scratch.moe_tmp.ptr, iters, 20, self.cuda.compute_stream)?;
+            let p0_blocks = (self.cuda.sm_count as u32).clamp(4, 20);
+            self.kernels.p0_keepalive(&self.cuda, self.scratch.moe_tmp.ptr, iters, p0_blocks, self.cuda.compute_stream)?;
             let _ = self.cuda.stream_kick(self.cuda.compute_stream);
             *last_poke = Instant::now();
         }
@@ -3065,12 +3067,13 @@ impl LlmModel {
         // with ZERO stalling tail before Layer l+1!
         let exp_mb = layer_exp_bytes as f64 / 1e6;
         let est_wait_ms = (nvme_misses.len() as f64) * (exp_mb / 1.8)
-            + ((cpu_ram_hits.len() + pf_hits.len()) as f64) * (exp_mb / 14.5);
+            + ((cpu_ram_hits.len() + pf_hits.len()) as f64) * (exp_mb / crate::profiler::HW_RAM_BW_GBS);
         let mut last_gpu_poke = Instant::now();
         if has_any_cpu && est_wait_ms >= 1.5 {
             let pulse_ms = (est_wait_ms * 0.50).clamp(0.65, 2.2);
             let iters = ((pulse_ms * self.p0_iters_per_ms) as i32).clamp(15_000, 220_000);
-            let _ = self.kernels.p0_keepalive(&self.cuda, self.scratch.moe_tmp.ptr, iters, 20, stream);
+            let p0_blocks = (self.cuda.sm_count as u32).clamp(4, 20);
+            let _ = self.kernels.p0_keepalive(&self.cuda, self.scratch.moe_tmp.ptr, iters, p0_blocks, stream);
             let _ = self.cuda.stream_kick(stream);
             last_gpu_poke = Instant::now();
         }

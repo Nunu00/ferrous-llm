@@ -1117,11 +1117,12 @@ impl Qwen4Model {
         let cpu_gate = vec![0.0f32; max_mids * cfg.expert_ffn_dim];
 
         // Auto-calibrate P0 keepalive speed on live GPU power state (AC vs Battery) so keepalive NEVER overshoots!
-        let _ = kernels.p0_keepalive(&cuda, scratch.p0_sink.ptr, 20_000, 20, cuda.compute_stream);
+        let p0_blocks = (cuda.sm_count as u32).clamp(4, 20);
+        let _ = kernels.p0_keepalive(&cuda, scratch.p0_sink.ptr, 20_000, p0_blocks, cuda.compute_stream);
         let _ = cuda.sync_stream(cuda.compute_stream);
         let t_cal = Instant::now();
         let cal_iters = 60_000i32;
-        let _ = kernels.p0_keepalive(&cuda, scratch.p0_sink.ptr, cal_iters, 20, cuda.compute_stream);
+        let _ = kernels.p0_keepalive(&cuda, scratch.p0_sink.ptr, cal_iters, p0_blocks, cuda.compute_stream);
         let _ = cuda.sync_stream(cuda.compute_stream);
         let cal_ms = (dur_s(t_cal.elapsed()) * 1000.0).max(0.25);
         let p0_iters_per_ms = (cal_iters as f64 / cal_ms).clamp(15_000.0, 90_000.0);
@@ -1378,7 +1379,8 @@ impl Qwen4Model {
     fn poke_p0_if_needed(&self, last_poke: &mut Instant) -> Result<(), String> {
         if last_poke.elapsed().as_secs_f64() >= 0.004 {
             let iters = ((0.60 * self.p0_iters_per_ms) as i32).clamp(10_000, 75_000);
-            self.kernels.p0_keepalive(&self.cuda, self.scratch.p0_sink.ptr, iters, 20, self.cuda.compute_stream)?;
+            let p0_blocks = (self.cuda.sm_count as u32).clamp(4, 20);
+            self.kernels.p0_keepalive(&self.cuda, self.scratch.p0_sink.ptr, iters, p0_blocks, self.cuda.compute_stream)?;
             let _ = self.cuda.stream_kick(self.cuda.compute_stream);
             *last_poke = Instant::now();
         }
@@ -1821,12 +1823,13 @@ impl Qwen4Model {
 
         // Periodic 0.60 ms P0 micro-heartbeat every 4 ms (~15% duty cycle, active on BOTH prefill AND decode!):
         // Locks RTX 3050 in P0 Boost (5500 MHz GDDR6) across long B>1 / prefill MoE layers with <=0.6ms max tail!
-        let est_wait_ms = (cpu_ram_hits.len() + pf_hits.len()) as f64 * (exp_bytes as f64 / 14.5e6)
+        let est_wait_ms = (cpu_ram_hits.len() + pf_hits.len()) as f64 * (exp_bytes as f64 / (crate::profiler::HW_RAM_BW_GBS * 1e6))
             + nvme_misses.len() as f64 * (exp_bytes as f64 / 1.9e6);
         let mut last_gpu_poke = Instant::now();
         if est_wait_ms >= 1.5 && gpu_jobs.len() <= 2 {
             let iters = ((0.65 * self.p0_iters_per_ms) as i32).clamp(12_000, 80_000);
-            self.kernels.p0_keepalive(&self.cuda, self.scratch.p0_sink.ptr, iters, 20, stream)?;
+            let p0_blocks = (self.cuda.sm_count as u32).clamp(4, 20);
+            self.kernels.p0_keepalive(&self.cuda, self.scratch.p0_sink.ptr, iters, p0_blocks, stream)?;
             let _ = self.cuda.stream_kick(stream);
             last_gpu_poke = Instant::now();
         }
@@ -1928,7 +1931,7 @@ impl Qwen4Model {
             let n_miss = allocated_slots.len();
             let wave_exps = if n_miss <= 3 { n_miss } else if n_miss <= 6 { 2 } else { 3 };
             let w0_exps = if !cpu_ram_hits.is_empty() && n_miss > wave_exps {
-                ((cpu_ram_hits.len() + 1) / 3).clamp(wave_exps, 4).min(n_miss)
+                ((cpu_ram_hits.len() + 2) / 5).clamp(wave_exps, 4).min(n_miss)
             } else {
                 wave_exps.min(n_miss)
             };
@@ -2144,8 +2147,17 @@ impl Qwen4Model {
         if self.cfg.ple_layer == Some(il) {
             if let Some(ref pw) = self.ple_weights {
                 self.cuda.h2d_async(self.scratch.ple_emb.ptr, self.scratch.h_ple_emb.ptr, b_cnt * dim * 4, stream)?;
-                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
-                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
+                let ple_q8_ptr = if matches!(pw.key.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::MXFP4)
+                    && matches!(pw.value.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::MXFP4)
+                {
+                    0
+                } else {
+                    // Reuse cur_q8 before launch_hc_mix overwrites it.
+                    self.kernels.quantize_q8_1(&self.cuda, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr, dim as i32, b_i32, stream)?;
+                    self.scratch.cur_q8.ptr
+                };
+                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, ple_q8_ptr, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, ple_q8_ptr, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
                 self.kernels.q4_ple_gate_norm(
                     &self.cuda, self.scratch.ple_key_out.ptr, self.scratch.res_hc.ptr, self.scratch.ple_val_out.ptr,
                     pw.norm_key.ptr, pw.norm_query.ptr, pw.norm_conv.ptr,
@@ -2193,11 +2205,17 @@ impl Qwen4Model {
                 let hd = self.cfg.head_dim as i32;
                 let q_full_dim = h * hd * 2; // 8192
                 let kv_dim = hkv * hd;       // 512
-                self.kernels.gemv_qkv_q8_0(
-                    &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
-                    self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
-                    q_full_dim, kv_dim, kv_dim, dim as i32, b_i32, stream,
-                )?;
+                if wq.ty == GgmlType::Q8_0 && wk.ty == GgmlType::Q8_0 && wv.ty == GgmlType::Q8_0 {
+                    self.kernels.gemv_qkv_q8_0(
+                        &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
+                        self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
+                        q_full_dim, kv_dim, kv_dim, dim as i32, b_i32, stream,
+                    )?;
+                } else {
+                    self.kernels.gemv(&self.cuda, wq.ty, wq.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, 0, q_full_dim, dim as i32, b_i32, false, stream)?;
+                    self.kernels.gemv(&self.cuda, wk.ty, wk.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.attn_k.ptr, 0, kv_dim, dim as i32, b_i32, false, stream)?;
+                    self.kernels.gemv(&self.cuda, wv.ty, wv.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.attn_v.ptr, 0, kv_dim, dim as i32, b_i32, false, stream)?;
+                }
                 let q_ptr = self.scratch.conv_out.ptr;
                 let gate_ptr = self.scratch.conv_out.ptr + (b_cnt * (h * hd) as usize * 4) as u64;
                 self.kernels.q4_q_gate_deinterleave(&self.cuda, self.scratch.qkvz.ptr, q_ptr, gate_ptr, h, hd, b_i32, stream)?;
@@ -2231,13 +2249,13 @@ impl Qwen4Model {
         // Wakes CPU ~40-60 us earlier per layer -> 100% overlaps ALL 40 GPU Shared Experts (128 MB/tok)
         // behind CPU routing + NVMe Direct I/O + AVX-512 VNNI experts AND kills 40 WDDM sync traps/tok!
         let layer = &self.layers[il];
-        self.kernels.gemv(&self.cuda, layer.router.ty, layer.router.buf.ptr, self.scratch.cur.ptr, 0, self.scratch.router.ptr, 0, self.cfg.n_experts as i32, dim as i32, b_i32, false, stream)?;
+        self.kernels.gemv(&self.cuda, layer.router.ty, layer.router.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.router.ptr, 0, self.cfg.n_experts as i32, dim as i32, b_i32, false, stream)?;
         self.cuda.d2h_async(self.scratch.h_router.ptr, self.scratch.router.ptr, b_cnt * self.cfg.n_experts * 4, stream)?;
         self.cuda.d2h_async(self.scratch.h_cur.ptr, self.scratch.cur.ptr, b_cnt * dim * 4, stream)?;
 
         if include_shadow && il + 1 < self.cfg.n_layers {
             let nr = &self.layers[il + 1].router;
-            self.kernels.gemv(&self.cuda, nr.ty, nr.buf.ptr, self.scratch.cur.ptr, 0, self.scratch.shadow_router.ptr, 0, self.cfg.n_experts as i32, dim as i32, b_i32, false, stream)?;
+            self.kernels.gemv(&self.cuda, nr.ty, nr.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.shadow_router.ptr, 0, self.cfg.n_experts as i32, dim as i32, b_i32, false, stream)?;
             self.cuda.d2h_async(self.scratch.h_shadow_router.ptr, self.scratch.shadow_router.ptr, b_cnt * self.cfg.n_experts * 4, stream)?;
         }
 
@@ -2604,11 +2622,17 @@ impl Qwen4Model {
         let hd = self.cfg.head_dim as i32;
         let q_full_dim = h * hd * 2;
         let kv_dim = hkv * hd;
-        self.kernels.gemv_qkv_q8_0(
-            &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
-            self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
-            q_full_dim, kv_dim, kv_dim, dim as i32, b_i32, stream,
-        )?;
+        if wq.ty == GgmlType::Q8_0 && wk.ty == GgmlType::Q8_0 && wv.ty == GgmlType::Q8_0 {
+            self.kernels.gemv_qkv_q8_0(
+                &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
+                self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
+                q_full_dim, kv_dim, kv_dim, dim as i32, b_i32, stream,
+            )?;
+        } else {
+            self.kernels.gemv(&self.cuda, wq.ty, wq.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, 0, q_full_dim, dim as i32, b_i32, false, stream)?;
+            self.kernels.gemv(&self.cuda, wk.ty, wk.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.attn_k.ptr, 0, kv_dim, dim as i32, b_i32, false, stream)?;
+            self.kernels.gemv(&self.cuda, wv.ty, wv.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.attn_v.ptr, 0, kv_dim, dim as i32, b_i32, false, stream)?;
+        }
         let q_ptr = self.scratch.conv_out.ptr;
         let gate_ptr = self.scratch.conv_out.ptr + (b_cnt * (h * hd) as usize * 4) as u64;
         self.kernels.q4_q_gate_deinterleave(&self.cuda, self.scratch.qkvz.ptr, q_ptr, gate_ptr, h, hd, b_i32, stream)?;
@@ -2627,7 +2651,7 @@ impl Qwen4Model {
         self.kernels.gemv(&self.cuda, wo.ty, wo.buf.ptr, 0, self.scratch.gdn_q8.ptr, self.scratch.blk_out.ptr, 0, dim as i32, h * hd, b_i32, false, stream)?;
         self.kernels.q4_hc_post_combine(&self.cuda, self.scratch.mtp_res_hc.ptr, self.scratch.blk_out.ptr, self.scratch.hc_inject.ptr, dim as i32, hc as i32, b_i32, stream)?;
         self.launch_hc_mix(self.scratch.mtp_res_hc.ptr, &m.layer.hc_ffn, true, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, b_i32)?;
-        self.kernels.gemv(&self.cuda, m.layer.router.ty, m.layer.router.buf.ptr, self.scratch.cur.ptr, 0, self.scratch.router.ptr, 0, n_exp as i32, dim as i32, b_i32, false, stream)?;
+        self.kernels.gemv(&self.cuda, m.layer.router.ty, m.layer.router.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.router.ptr, 0, n_exp as i32, dim as i32, b_i32, false, stream)?;
         self.cuda.d2h_async(self.scratch.h_router.ptr, self.scratch.router.ptr, b_cnt * n_exp * 4, stream)?;
         self.cuda.d2h_async(self.scratch.h_cur.ptr, self.scratch.cur.ptr, b_cnt * dim * 4, stream)?;
         if with_host_signal {

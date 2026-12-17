@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-// Hardware ceilings measured directly on this exact laptop (2026-12-09)
-pub const HW_VRAM_BW_GBS: f64 = 187.21;
-pub const HW_RAM_BW_GBS: f64 = 14.62;
-pub const HW_PCIE_H2D_GBS: f64 = 7.80;
+// Hardware ceilings calibrated for desktop PC: GTX 1050 Ti (sm_61) + Dual-Channel DDR4-2667 + PCIe Gen3 x16 + Sabrent NVMe
+pub const HW_VRAM_BW_GBS: f64 = 112.13;
+pub const HW_RAM_BW_GBS: f64 = 30.0;
+pub const HW_PCIE_H2D_GBS: f64 = 12.2;
 pub const HW_NVME_QD8_GBS: f64 = 2.08;
 
 #[repr(C)]

@@ -256,9 +256,14 @@ extern "C" __global__ void embed_lookup_q5_0(
     }
 }
 
+// Pascal sm_61 Read-Only Cache (`LDG.E.CI`) branchless 2-byte-aligned 32-bit loader!
 __device__ __forceinline__ uint32_t load_u32_2b(const void* p) {
-    const uint16_t* s = (const uint16_t*)p;
-    return (uint32_t)s[0] | ((uint32_t)s[1] << 16);
+    size_t addr = reinterpret_cast<size_t>(p);
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(addr & ~static_cast<size_t>(3u));
+    uint32_t odd = (uint32_t)(addr & 2u);
+    uint32_t lo = __ldg(&p32[0]);
+    uint32_t hi = odd ? __ldg(&p32[1]) : 0u;
+    return __funnelshift_r(lo, hi, odd << 3);
 }
 
 // ============================================================================
@@ -922,7 +927,9 @@ extern "C" __global__ void gemv_q4_K_q8_1(
 }
 
 // ============================================================================
-// 6. Q6_K — Dedicated 100%-Occupancy (<= 36 regs) B=1 1-Row + Batched GEMM!
+// 6. Q6_K — Dedicated 100%-Occupancy (<= 32 regs) Single-dp4a Sign-Xor B=1 + Batched GEMM!
+//    Uses exact algebra `((q_u6 << 2) ^ 0x80808080) = 4 * (q_u6 - 32)` in signed int8
+//    to cut `__dp4a` instructions in HALF (4 -> 2) and SFU `int->float` conversions in HALF!
 // ============================================================================
 extern "C" __global__ void gemv_q6_K_b1_q8_1(
     const block_q6_K* __restrict__ W,
@@ -958,21 +965,21 @@ extern "C" __global__ void gemv_q6_K_b1_q8_1(
     float acc = 0.0f;
     for (int i = 0; i < nb_k; ++i) {
         const block_q6_K* wb = &w_row[i];
-        float d = __half2float(__ldg(&wb->d));
-        float sc_lo = (float)__ldg(&wb->scales[scl]);
-        float sc_hi = (float)__ldg(&wb->scales[sch]);
+        float d4 = 0.25f * __half2float(__ldg(&wb->d));
+        int sc_lo = (int)__ldg(&wb->scales[scl]);
+        int sc_hi = (int)__ldg(&wb->scales[sch]);
         uint32_t l4 = load_u32_2b(wb->ql + ql_off);
         uint32_t h4 = load_u32_2b(wb->qh + qh_off);
-        int q_lo = (int)((l4 & 0x0F0F0F0Fu) | (((h4 >> qsl) & 0x03030303u) << 4));
-        int q_hi = (int)(((l4 >> 4) & 0x0F0F0F0Fu) | (((h4 >> qsh) & 0x03030303u) << 4));
+        int q_lo4 = (int)((((l4 & 0x0F0F0F0Fu) << 2) | (((h4 >> qsl) & 0x03030303u) << 6)) ^ 0x80808080u);
+        int q_hi4 = (int)(((((l4 >> 4) & 0x0F0F0F0Fu) << 2) | (((h4 >> qsh) & 0x03030303u) << 6)) ^ 0x80808080u);
         const block_q8_1* xb_lo = &X[i * 8 + sbl];
         const block_q8_1* xb_hi = &X[i * 8 + sbh];
         int x_lo = __ldg(((const int*)xb_lo->qs) + pos4);
         int x_hi = __ldg(((const int*)xb_hi->qs) + pos4);
-        int dot_lo = __dp4a(q_lo, x_lo, 0) - 32 * __dp4a(0x01010101, x_lo, 0);
-        int dot_hi = __dp4a(q_hi, x_hi, 0) - 32 * __dp4a(0x01010101, x_hi, 0);
-        acc = fmaf(d * sc_lo * __ldg(&xb_lo->ds.x), (float)dot_lo, acc);
-        acc = fmaf(d * sc_hi * __ldg(&xb_hi->ds.x), (float)dot_hi, acc);
+        int sdot_lo = sc_lo * __dp4a(q_lo4, x_lo, 0);
+        int sdot_hi = sc_hi * __dp4a(q_hi4, x_hi, 0);
+        float part = fmaf(__ldg(&xb_lo->ds.x), (float)sdot_lo, __ldg(&xb_hi->ds.x) * (float)sdot_hi);
+        acc = fmaf(d4, part, acc);
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
@@ -981,7 +988,6 @@ extern "C" __global__ void gemv_q6_K_b1_q8_1(
     }
 }
 
-// 32-lane zero-inner-loop Q6_K batched GEMM (template-unrolled BB=1..8 -> low regs, high occupancy!)
 template <int BB>
 __device__ __forceinline__ void gemv_q6_K_q8_1_body(
     const block_q6_K* __restrict__ w_row,
@@ -1016,13 +1022,13 @@ __device__ __forceinline__ void gemv_q6_K_q8_1_body(
 
     for (int i = 0; i < nb_k; ++i) {
         const block_q6_K* wb = &w_row[i];
-        float d = __half2float(__ldg(&wb->d));
-        float d_sc_lo = d * (float)__ldg(&wb->scales[scl]);
-        float d_sc_hi = d * (float)__ldg(&wb->scales[sch]);
+        float d4 = 0.25f * __half2float(__ldg(&wb->d));
+        int sc_lo = (int)__ldg(&wb->scales[scl]);
+        int sc_hi = (int)__ldg(&wb->scales[sch]);
         uint32_t l4 = load_u32_2b(wb->ql + ql_off);
         uint32_t h4 = load_u32_2b(wb->qh + qh_off);
-        int q_lo = (int)((l4 & 0x0F0F0F0Fu) | (((h4 >> qsl) & 0x03030303u) << 4));
-        int q_hi = (int)(((l4 >> 4) & 0x0F0F0F0Fu) | (((h4 >> qsh) & 0x03030303u) << 4));
+        int q_lo4 = (int)((((l4 & 0x0F0F0F0Fu) << 2) | (((h4 >> qsl) & 0x03030303u) << 6)) ^ 0x80808080u);
+        int q_hi4 = (int)(((((l4 >> 4) & 0x0F0F0F0Fu) << 2) | (((h4 >> qsh) & 0x03030303u) << 6)) ^ 0x80808080u);
 
         #pragma unroll
         for (int bb = 0; bb < BB; ++bb) {
@@ -1031,10 +1037,10 @@ __device__ __forceinline__ void gemv_q6_K_q8_1_body(
             const block_q8_1* xb_hi = &x_ptr[i * 8 + sbh];
             int x_lo = __ldg(((const int*)xb_lo->qs) + pos4);
             int x_hi = __ldg(((const int*)xb_hi->qs) + pos4);
-            int dot_lo = __dp4a(q_lo, x_lo, 0) - 32 * __dp4a(0x01010101, x_lo, 0);
-            int dot_hi = __dp4a(q_hi, x_hi, 0) - 32 * __dp4a(0x01010101, x_hi, 0);
-            acc[bb] = fmaf(d_sc_lo * __ldg(&xb_lo->ds.x), (float)dot_lo, acc[bb]);
-            acc[bb] = fmaf(d_sc_hi * __ldg(&xb_hi->ds.x), (float)dot_hi, acc[bb]);
+            int sdot_lo = sc_lo * __dp4a(q_lo4, x_lo, 0);
+            int sdot_hi = sc_hi * __dp4a(q_hi4, x_hi, 0);
+            float part = fmaf(__ldg(&xb_lo->ds.x), (float)sdot_lo, __ldg(&xb_hi->ds.x) * (float)sdot_hi);
+            acc[bb] = fmaf(d4, part, acc[bb]);
         }
     }
     float bv = bias ? bias[row] : 0.0f;
@@ -1563,8 +1569,22 @@ extern "C" __global__ void gemv_f16(
     const __half* w_row = W + (size_t)row * K;
     const float* x_vec = X + (size_t)b * K;
     float acc = 0.0f;
-    for (int i = lane; i < K; i += 32) {
-        acc = fmaf(__half2float(w_row[i]), x_vec[i], acc);
+    if ((K & 3) == 0 && ((((size_t)w_row) & 7u) == 0)) {
+        int k4 = K >> 2;
+        const uint2* w4 = reinterpret_cast<const uint2*>(w_row);
+        const float4* x4 = reinterpret_cast<const float4*>(x_vec);
+        for (int i = lane; i < k4; i += 32) {
+            uint2 wh = __ldg(&w4[i]);
+            float4 xv = __ldg(&x4[i]);
+            acc = fmaf(__half2float((__half)(wh.x & 0xFFFFu)), xv.x, acc);
+            acc = fmaf(__half2float((__half)(wh.x >> 16)),     xv.y, acc);
+            acc = fmaf(__half2float((__half)(wh.y & 0xFFFFu)), xv.z, acc);
+            acc = fmaf(__half2float((__half)(wh.y >> 16)),     xv.w, acc);
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) {
+            acc = fmaf(__half2float(__ldg(&w_row[i])), __ldg(&x_vec[i]), acc);
+        }
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
@@ -1592,8 +1612,22 @@ extern "C" __global__ void gemv_bf16(
     const uint16_t* w_row = W + (size_t)row * K;
     const float* x_vec = X + (size_t)b * K;
     float acc = 0.0f;
-    for (int i = lane; i < K; i += 32) {
-        acc = fmaf(bf16_to_fp32(w_row[i]), x_vec[i], acc);
+    if ((K & 3) == 0 && ((((size_t)w_row) & 7u) == 0)) {
+        int k4 = K >> 2;
+        const uint2* w4 = reinterpret_cast<const uint2*>(w_row);
+        const float4* x4 = reinterpret_cast<const float4*>(x_vec);
+        for (int i = lane; i < k4; i += 32) {
+            uint2 wb = __ldg(&w4[i]);
+            float4 xv = __ldg(&x4[i]);
+            acc = fmaf(__uint_as_float(wb.x << 16),         xv.x, acc);
+            acc = fmaf(__uint_as_float(wb.x & 0xFFFF0000u), xv.y, acc);
+            acc = fmaf(__uint_as_float(wb.y << 16),         xv.z, acc);
+            acc = fmaf(__uint_as_float(wb.y & 0xFFFF0000u), xv.w, acc);
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) {
+            acc = fmaf(bf16_to_fp32(__ldg(&w_row[i])), __ldg(&x_vec[i]), acc);
+        }
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
@@ -2977,11 +3011,11 @@ extern "C" __global__ void moe_indirect_gate_up_q5_K_q8_1(
         const block_q5_K* wb = &w_row[i];
         uint32_t w4 = __ldg(((const uint32_t*)wb->qs) + lane);
         uint32_t h4 = __ldg(((const uint32_t*)wb->qh) + pos4);
-        float d = __half2float(__ldg(&wb->d));
-        float dmin = __half2float(__ldg(&wb->dmin));
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(sb_lo, wb->scales, &sc0, &m0);
-        get_scale_min_k4(sb_hi, wb->scales, &sc1, &m1);
+        uint4 hdr = __ldg(reinterpret_cast<const uint4*>(wb));
+        __half2 dd = *reinterpret_cast<const __half2*>(&hdr.x);
+        float d = __low2float(dd), dmin = __high2float(dd);
+        uint32_t sc0, m0, sc1, m1;
+        get_scale_min_k4_chunk(chunk, hdr.y, hdr.z, hdr.w, &sc0, &m0, &sc1, &m1);
         uint32_t hb0 = ((h4 >> sb_lo) & 0x01010101u) << 4;
         uint32_t hb1 = ((h4 >> sb_hi) & 0x01010101u) << 4;
         const block_q8_1* xb0 = &x_ptr[i * 8 + sb_lo];
@@ -3339,11 +3373,11 @@ extern "C" __global__ void moe_indirect_down_add_q5_K_q8_1(
             const block_q5_K* wb = &w_row[i];
             uint32_t w4 = __ldg(((const uint32_t*)wb->qs) + lane);
             uint32_t h4 = __ldg(((const uint32_t*)wb->qh) + pos4);
-            float d = __half2float(__ldg(&wb->d));
-            float dmin = __half2float(__ldg(&wb->dmin));
-            uint8_t sc0, m0, sc1, m1;
-            get_scale_min_k4(sb_lo, wb->scales, &sc0, &m0);
-            get_scale_min_k4(sb_hi, wb->scales, &sc1, &m1);
+            uint4 hdr = __ldg(reinterpret_cast<const uint4*>(wb));
+            __half2 dd = *reinterpret_cast<const __half2*>(&hdr.x);
+            float d = __low2float(dd), dmin = __high2float(dd);
+            uint32_t sc0, m0, sc1, m1;
+            get_scale_min_k4_chunk(chunk, hdr.y, hdr.z, hdr.w, &sc0, &m0, &sc1, &m1);
             uint32_t hb0 = ((h4 >> sb_lo) & 0x01010101u) << 4;
             uint32_t hb1 = ((h4 >> sb_hi) & 0x01010101u) << 4;
             const block_q8_1* xb0 = &x_ptr[i * 8 + sb_lo];
